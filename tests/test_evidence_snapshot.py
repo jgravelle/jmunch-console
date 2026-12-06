@@ -269,6 +269,8 @@ class EmptyAttributionWindow(unittest.TestCase):
         t = build()["tokens"]
         self.assertEqual(set(t) >= {"savings_counter", "modeled_cost", "attributable"}, True)
         self.assertEqual(t["savings_counter"]["unit"], "tokens")
+        # the meter also counts in-process callers, so its basis must not claim servers only
+        self.assertIn("import the tools directly", t["savings_counter"]["basis"])
         self.assertIn("not an invoice", t["modeled_cost"]["basis"])
         self.assertIn("not a complete cost inventory", t["providers_not_covered"])
 

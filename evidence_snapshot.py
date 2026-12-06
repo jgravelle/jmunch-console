@@ -432,8 +432,10 @@ def _tokens(savings_r: dict, usage_r: dict, roi_r: dict) -> dict:
         counter = {
             "state": OK if total is not None else UNAVAILABLE,
             "unit": "tokens",
-            "basis": "per-lookup figures jcm servers record in their savings meter (_savings.json); "
-                     "each is the server's estimate for that lookup, not a billed amount",
+            "basis": "per-lookup estimates in jcm's savings meter (_savings.json), not billed amounts. "
+                     "Every process that runs jcm tools against this store adds to it: MCP servers, and also "
+                     "scripts, tests or benchmarks that import the tools directly. Calls served over MCP are "
+                     "the ones that also move _tool_counters.json and the server heartbeat file",
             "lifetime": total,
             "windows": sv.get("windows") or {},
             "window_basis": sv.get("window_basis"),

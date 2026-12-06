@@ -525,6 +525,11 @@ How to read the values:
 - **Empty attribution window.** When no spend in the window joins to a durable
   change, `tokens.attributable.delivery.state` is `empty_window` and its
   figures are `null`. That is not evidence of zero cost or zero output.
+- **What the savings counter counts.** `_savings.json` takes every lookup run
+  against the index store, including scripts, tests and benchmarks that import
+  jCodeMunch's tools directly. So the counter can rise while the server
+  heartbeat file stays old: only calls served over MCP move the heartbeat and
+  `_tool_counters.json`.
 - **Provider scope.** Cost figures cover Claude Code transcripts on this host
   and, with an Admin API key, the Anthropic organization. Other vendors and
   harnesses are not covered.
