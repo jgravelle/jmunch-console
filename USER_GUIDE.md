@@ -25,6 +25,7 @@ licensing). For a quick overview and install, see the [README](README.md).
   - [Stopping and restarting the console](#stopping-and-restarting-the-console)
   - [Capturing logs and perf telemetry](#capturing-logs-and-perf-telemetry)
   - [Licensing and the soft-gate](#licensing-and-the-soft-gate)
+  - [Evidence snapshot for harnesses](#evidence-snapshot-for-harnesses)
   - [Sample-data (fixtures) mode](#sample-data-fixtures-mode)
 - [Where your data lives](#where-your-data-lives)
 
@@ -458,6 +459,78 @@ boundary. It exists to surface the value of a license, not to enforce one.
   (the dot prompt), then an environment variable, then the suite's `license_key`
   config, so a key set in any of those places counts and agrees with what the
   suite sees.
+---
+
+### Evidence snapshot for harnesses
+
+An external harness or task hub can read one compact, timestamped record of
+what the console knows, instead of scraping the UI or rescanning transcripts.
+
+| Call | What it does |
+|------|--------------|
+| `GET /api/snapshot` | Returns the last collected snapshot at once. It never collects. Before the first collection it returns `state: "never_collected"`. |
+| `POST /api/snapshot/refresh` | Collects a new snapshot. Body (all optional): `wait` (default `true`), `timeout` in seconds (default 120, max 300), `fresh` (default `false`; `true` drops the console's own short caches first). |
+
+How refresh behaves:
+
+- **Single-flight.** Only one collection runs at a time. A refresh that arrives
+  during one joins it (`refresh.result: "joined"`) and gets the same snapshot.
+- **No rescan per poll.** A refresh within 15 seconds of the last one reuses it
+  (`result: "recent"`, with `retry_after_s`).
+- **Readers never wait.** `GET` returns the published snapshot while a
+  collection runs, with `refresh.in_progress: true`.
+- **Budgeted.** Sources run in parallel, 90 seconds each. A slow source is
+  marked `timeout` and the snapshot is published as `partial`. The rest of
+  the snapshot is still valid.
+- `wait: false` returns `202` at once; read the result with `GET` later. A
+  `wait` that runs out also returns `202` (`result: "pending"`).
+- Refresh only reads, so it works in read-only mode. The token, if set, still
+  applies.
+
+What it never does: stop a process, reindex, write a setting, or restart
+anything. Its figures are diagnostic evidence, not a test of whether a task was
+done.
+
+Sections, each kept apart from the others:
+
+| Section | Holds |
+|---------|-------|
+| `packages` | Installed release and package health per product, on this host |
+| `serving` | What running servers report they loaded, the detectors that saw them, and `skew` against the installed release |
+| `index` | Per-repo freshness, counts, completeness, watcher state, index store |
+| `performance` | Latency, error and cache-hit figures, or why they are absent |
+| `surface` | The configured tool surface; `reduced` when it is narrower than `full` |
+| `tokens` | Three separate figures: `savings_counter` (tokens), `modeled_cost` (list-price arithmetic) and `attributable` (provider billing and spend joined to durable changes) |
+| `collection` | Start and finish time, and per source: status, observation time, duration |
+
+How to read the values:
+
+- **`null` is never zero.** Each `null` sits next to a `state` and a `reason`.
+- **Source status:** `ok`, `fixture` (only when fixtures are forced),
+  `unavailable`, `timeout` or `error`. A live read that fell back to sample
+  data is `unavailable`. Sample data is never reported as observed.
+- **Observation time.** Each source reports when its data was read. A value
+  from a console cache reports the cache's time, not the refresh time.
+- **Age.** `age_s` is computed on every read. `stale` turns true after 300
+  seconds. The snapshot never refreshes itself.
+- **Serving `not_detected` is not absence.** It means the detectors saw nothing
+  within their scope. `absence_proven` is always `false`, and `not_covered`
+  lists what the detectors can't see: other hosts, containers, network
+  transports, other OS users, other index stores. `unavailable` means a
+  detector could not run.
+- **Detector scope.** `serving.detectors` names each detector's host, process
+  scope, config scope (index store or CLI name) and the products it covers.
+  `jcm_install_status` reports versions. `console_process_table` reports only
+  pids, so a product seen only there has `identity: "unknown"`.
+- **Empty attribution window.** When no spend in the window joins to a durable
+  change, `tokens.attributable.delivery.state` is `empty_window` and its
+  figures are `null`. That is not evidence of zero cost or zero output.
+- **Provider scope.** Cost figures cover Claude Code transcripts on this host
+  and, with an Admin API key, the Anthropic organization. Other vendors and
+  harnesses are not covered.
+
+The snapshot leaves out license keys and license state.
+
 ---
 
 ### Sample-data (fixtures) mode

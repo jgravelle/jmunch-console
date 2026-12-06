@@ -45,6 +45,9 @@ console falls back to sample data. Offline-safe, binds to `127.0.0.1` only.
 | **Help** | Read-only in-console assistant that answers questions from your real source, via your local Claude Code |
 | **Config** (gear) | Edit suite and console settings; restart or stop the console |
 
+For harness integration, `GET /api/snapshot` serves one compact, read-only,
+timestamped evidence record; see the User Guide.
+
 The left rail also shows per-product install and license status, and a curated
 **Compatible Apps** group.
 
