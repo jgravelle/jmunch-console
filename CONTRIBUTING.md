@@ -38,6 +38,7 @@ Three principles shape what belongs here:
 
 ```
 server.py        stdlib HTTP server + data adapters (live CLI -> fixture fallback)
+evidence_snapshot.py  the harness snapshot: vocabulary, builder, single-flight store
 web/
   index.html     shell: brand, nav mount, view mount, asset links
   app.js         all screens, routing, polling, actions (vanilla JS, no build)
@@ -45,6 +46,7 @@ web/
   components.css base component styles
   polish.css     additive visual polish layer (loaded after components.css)
 fixtures/        sample payloads per endpoint (repos, config, savings, usage, ...)
+tests/           stdlib unittest suite (python -m unittest discover -s tests)
 data/            runtime state, gitignored (settings, licenses, history)
 .github/workflows/release.yml   auto-tag + release on every version bump to main
 ```
@@ -252,6 +254,34 @@ filesystem/process probe (no CLI shell-out), so it polls every few seconds.
   logging" (`POST /api/enable-server-logging`) writes the `log_file` config and
   restarts the jcm server (needs `jcodemunch-mcp` 1.108.64+).
 
+### Evidence snapshot
+
+`GET /api/snapshot` and `POST /api/snapshot/refresh` serve one read-only record
+for an external harness (see the User Guide section of the same name for the
+contract). The split:
+
+- `evidence_snapshot.py` holds everything that needs no live suite: the state
+  vocabulary, `build()` (raw source readings in, snapshot out, no I/O),
+  `collect()` (parallel readers with a per-source budget) and `SnapshotStore`
+  (non-blocking deep-copy reads, single-flight refresh, a 15 s reuse window).
+- `server.py`'s `_snap_r_*` readers wrap the existing adapters and return a
+  reading with the time the data was actually observed (`_cache_stamp` for a
+  cached adapter).
+
+Rules to keep when adding a source or field:
+
+- Never report `null` without a `state` and a `reason`, and never report a
+  missing figure as `0`.
+- A live adapter that fell back to its fixture is `unavailable`, not data.
+- Keep installed vs serving, index vs package health, and savings vs modeled
+  cost vs billing in separate sections.
+- A detector that finds nothing reports `not_detected` with its scope, never
+  absence.
+- A reader calls no action. `tests/test_evidence_snapshot.py` enforces this
+  over every `_snap*` / `snapshot_*` function by AST.
+- A new list field ships with its cap and a `*_total` / `*_truncated` key, so
+  it is never bounded later under a caller who read it as complete.
+
 ### License soft-gate
 
 Some panels nudge unlicensed seats toward entering a key by greying out or
@@ -296,7 +326,10 @@ regression: the gate then "sticks" for up to the 60s TTL.
 
 Before pushing:
 
-- `python -m py_compile server.py` (syntax) and `node --check web/app.js`.
+- `python -m py_compile server.py evidence_snapshot.py` (syntax) and
+  `node --check web/app.js`.
+- `python -m unittest discover -s tests -v` (standard library, synthetic data
+  only; never put real billing or customer data in a test or fixture).
 - For a behavior change, run it: `JMUNCH_CONSOLE_FIXTURES=1 python server.py` on a
   throwaway port and exercise the endpoint, or drive the UI in a browser and
   confirm zero console errors. Fixtures mode lets you verify without the suite.

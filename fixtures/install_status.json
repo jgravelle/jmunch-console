@@ -1,0 +1,32 @@
+{
+  "servers": {
+    "installed_version": "1.108.444",
+    "installed_build": null,
+    "package_dir": "/opt/sample/site-packages/jcodemunch_mcp",
+    "scope": "servers registered under this index store on this machine",
+    "servers": [
+      {
+        "pid": 41001,
+        "client_id": "jcodemunch-mcp",
+        "version": "1.108.444",
+        "transport": "stdio",
+        "started_at": "2026-06-07T06:10:00+00:00",
+        "package_dir": "/opt/sample/site-packages/jcodemunch_mcp",
+        "restart_required": false,
+        "basis": "version",
+        "reason": "serving the installed version 1.108.444"
+      },
+      {
+        "pid": 41002,
+        "client_id": "jcodemunch-mcp",
+        "version": "1.108.442",
+        "transport": "stdio",
+        "started_at": "2026-06-05T09:00:00+00:00",
+        "package_dir": "/opt/sample/site-packages/jcodemunch_mcp",
+        "restart_required": true,
+        "basis": "version",
+        "reason": "started on 1.108.442; 1.108.444 is installed"
+      }
+    ]
+  }
+}

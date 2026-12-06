@@ -29,6 +29,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+
+import evidence_snapshot as _ev
 
 ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
@@ -4294,6 +4297,209 @@ def roi_panel(window_raw) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Evidence snapshot (GET /api/snapshot, POST /api/snapshot/refresh): one compact,
+# read-only, timestamped record for an external harness (jmunch-console#3). The
+# vocabulary, builder and single-flight store live in evidence_snapshot.py;
+# this block only supplies the readers. Each reader returns a source reading
+# with the time its data was actually observed (a console cache hit reports the
+# cache's stamp, not the refresh time). Nothing here acts on the suite.
+# --------------------------------------------------------------------------- #
+
+def _cache_stamp(key: str) -> float | None:
+    ent = _CACHE.get(key)
+    return ent[0] if ent else None
+
+
+def _snap_tagged(payload: dict, cache_key: str | None, what: str) -> dict:
+    """A reading from a console adapter that tags `_source`. Fixture data counts
+    only when fixtures are forced; a live adapter that fell back to sample data
+    reads as unavailable, so sample data is never reported as observed."""
+    src = payload.get("_source")
+    stamp = _cache_stamp(cache_key) if cache_key else None
+    if src == "live":
+        return _ev.reading(_ev.OK, payload, observed_at=stamp or time.time())
+    if src == "fixture" and FORCE_FIXTURES:
+        return _ev.reading(_ev.FIXTURE, payload, observed_at=stamp or time.time(),
+                           reason="fixtures forced (JMUNCH_CONSOLE_FIXTURES=1): sample data")
+    return _ev.reading(_ev.UNAVAILABLE, observed_at=stamp,
+                       reason=payload.get("_degraded_reason") or payload.get("error")
+                       or f"{what} gave no live answer")
+
+
+def _snap_procs() -> tuple[list, bool]:
+    """One process-table read shared by every reader in a collection. The
+    console's own pid must appear in it, else enumeration failed or was cut
+    short, and an empty match would be meaningless rather than 'none running'."""
+    rows = _cached("snapshot_procs", 5.0, _enumerate_processes)
+    return rows, any(pid == os.getpid() for pid, _pp, _c in rows)
+
+
+def _snap_r_products() -> dict:
+    d = products()
+    rows = [{k: p.get(k) for k in ("id", "installed", "version", "latest_version",
+                                   "update_available", "editable", "broken")}
+            for p in d.get("products", [])]  # license state stays out of the snapshot
+    return _snap_tagged({"products": rows, "_source": d.get("_source")}, "products", "the product probe")
+
+
+def _snap_r_install_status() -> dict:
+    if FORCE_FIXTURES:
+        fx = _fixture("install_status")
+        return _ev.reading(_ev.FIXTURE, {"servers": fx.get("servers"), "index_store": str(_code_index_dir())},
+                           observed_at=time.time(), reason="fixtures forced: sample data")
+    raw = _run_cli(["install-status", "--json"], timeout=60)
+    now = time.time()
+    if not raw:
+        return _ev.reading(_ev.UNAVAILABLE, observed_at=now,
+                           reason=f"`{MCP_BIN} install-status --json` failed or is not on PATH")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return _ev.reading(_ev.UNAVAILABLE, observed_at=now, reason="install-status emitted no JSON")
+    return _ev.reading(_ev.OK, {"servers": data.get("servers"), "index_store": str(_code_index_dir())},
+                       observed_at=now)
+
+
+def _snap_r_processes() -> dict:
+    rows, ok = _snap_procs()
+    method = ("Get-CimInstance Win32_Process (PowerShell)" if sys.platform == "win32"
+              else "ps -eo pid,ppid,args")
+    if not ok:
+        return _ev.reading(_ev.UNAVAILABLE, {"method": method}, observed_at=time.time(),
+                           reason="process enumeration failed or did not include the console itself")
+    groups = [{"product": prod_id,
+               "procs": [{"pid": pid} for pid in _running_server_pids(binname, rows)]}
+              for prod_id, _n, binname, _e, _d, _g in PRODUCTS]
+    return _ev.reading(_ev.OK, {"method": method, "groups": groups},
+                       observed_at=_cache_stamp("snapshot_procs") or time.time())
+
+
+def _snap_r_repos() -> dict:
+    return _snap_tagged(repos(), "repos", f"`{MCP_BIN} list-repos`")
+
+
+def _snap_r_diagnostics() -> dict:
+    if FORCE_FIXTURES:
+        sig = (_fixture("diagnostics").get("signals") or {})
+        return _ev.reading(_ev.FIXTURE, sig, observed_at=time.time(), reason="fixtures forced: sample data")
+    rows, ok = _snap_procs()
+    idx = _code_index_dir()
+    return _ev.reading(_ev.OK, {
+        "index_dir": str(idx),
+        "watcher_running": bool(_watcher_pids(rows)) if ok else None,
+        "heartbeat": _heartbeat(),
+        "perf_telemetry_db": (idx / "telemetry.db").is_file(),
+        "perf_telemetry_enabled": _perf_telemetry_cfg(),
+    }, observed_at=time.time())
+
+
+def _snap_r_surface() -> dict:
+    return _snap_tagged(_cached("surface", 60.0, surface_panel), "surface", f"`{MCP_BIN} surface --json`")
+
+
+def _snap_r_savings() -> dict:
+    """The meter only (cheap file reads). The windowed transcript receipt behind
+    /api/savings is the slow scan the issue timed out on; it stays out."""
+    model = _resolve_model(None)
+    windows = {}
+    for rng in ("today", "week", "month"):
+        tok, _series, note = _meter_window(rng)
+        since, until = _range_bounds(rng)
+        w = {"tokens_saved": tok, "state": "ok" if tok is not None else "unavailable",
+             "since": since, "until": until}
+        if note:
+            w["note"] = note
+        elif tok is None:
+            w["reason"] = "the meter's daily book does not cover this window"
+        windows[rng] = w
+    return _ev.reading(_ev.OK, {
+        "tokens_saved_total": _lifetime_savings(),
+        "usd_saved_total": _lifetime_usd(model),
+        "model": model,
+        "rate": _model_rates()["rates"].get(model),
+        "windows": windows,
+        "window_basis": "calendar days in the console's local time zone; week starts Monday, "
+                        "so a week can reach into the previous month",
+    }, observed_at=time.time())
+
+
+def _snap_r_usage() -> dict:
+    d = usage_panel()
+    if d.get("_source") == "live":
+        local = d.get("local") or {}
+        return _ev.reading(_ev.OK, {
+            "local": {"available": local.get("available"), "day_usd": local.get("day_usd")},
+            "cost": d.get("cost") or {},
+        }, observed_at=_cache_stamp("usage_local") or time.time())
+    return _snap_tagged(d, None, "transcript usage")
+
+
+def _snap_r_roi() -> dict:
+    return _snap_tagged(roi_panel("30"), "roi_30", "the delivery roll-up")
+
+
+_SNAP_READERS = {
+    "products": _snap_r_products,
+    "install_status": _snap_r_install_status,
+    "processes": _snap_r_processes,
+    "repos": _snap_r_repos,
+    "diagnostics": _snap_r_diagnostics,
+    "surface": _snap_r_surface,
+    "savings": _snap_r_savings,
+    "usage": _snap_r_usage,
+    "roi": _snap_r_roi,
+}
+# Console caches a `fresh` refresh drops first, so it re-reads instead of
+# reporting a cached observation (whose age it would still state honestly).
+_SNAP_FRESH_KEYS = ("products", "repos", "surface", "roi_30", "usage_local",
+                    "cfg_perf_telemetry", "snapshot_procs")
+
+
+def _snapshot_collect(fresh: bool = False) -> dict:
+    if fresh:
+        for k in _SNAP_FRESH_KEYS:
+            _CACHE.pop(k, None)
+    started = time.time()
+    readings = _ev.collect(_SNAP_READERS)
+    return _ev.build(readings, started=started, finished=time.time(), meta={
+        "product_ids": [p[0] for p in PRODUCTS],
+        "host": socket.gethostname(),
+        "platform": sys.platform,
+        "console_version": VERSION,
+        "console_pid": os.getpid(),
+        "read_only": not ALLOW_LAUNCH,
+        "fixtures_forced": FORCE_FIXTURES,
+        "mcp_bin": MCP_BIN,
+    })
+
+
+_SNAPSHOTS = _ev.SnapshotStore(_snapshot_collect)
+
+
+def snapshot_get() -> dict:
+    snap = _SNAPSHOTS.read()
+    snap["_source"] = "fixture" if FORCE_FIXTURES else "live"
+    return snap
+
+
+def snapshot_refresh(body: dict) -> dict:
+    """Explicit refresh. Read-only, so it is NOT ALLOW_LAUNCH-gated; the bearer
+    token still applies. Single-flight: a refresh that arrives during one joins
+    it. `wait` (default true) blocks up to `timeout` seconds (max 300)."""
+    wait = body.get("wait", True) is not False
+    try:
+        timeout = min(300.0, max(1.0, float(body.get("timeout", 120))))
+    except (TypeError, ValueError):
+        timeout = 120.0
+    res = _SNAPSHOTS.refresh(wait=wait, timeout=timeout, fresh=bool(body.get("fresh")))
+    snap = snapshot_get()
+    snap["refresh"].update(res)
+    if res["result"] == "pending" or (not wait and res["result"] in ("started", "joined")):
+        snap["_status"] = 202
+    return snap
+
+
+# --------------------------------------------------------------------------- #
 # Help chat: a read-only "Ask" bot grounded in the user's own installed source.
 # It shells out to their `claude` CLI in headless print mode, so the console
 # manages no API keys and the cost lands on the user's own Claude quota. The bot
@@ -4441,6 +4647,7 @@ _API = {
     "/api/diagnostics": lambda q: diagnostics(),
     "/api/alerts": lambda q: alerts_panel(),
     "/api/health": lambda q: health((q.get("repo") or [""])[0]),
+    "/api/snapshot": lambda q: snapshot_get(),
     "/api/meta": lambda q: {
         "name": "jMunch Console",
         "version": VERSION,
@@ -4493,6 +4700,7 @@ _POST_API = {
     "/api/alert-set":    lambda b: alert_set(str(b.get("id", "")), b.get("enabled"), b.get("threshold")),
     "/api/console-restart": lambda b: console_restart(),
     "/api/console-stop":    lambda b: console_stop(),
+    "/api/snapshot/refresh": lambda b: snapshot_refresh(b),
     "/api/other-install":   lambda b: other_install(str(b.get("app", ""))),
     "/api/other-upgrade":   lambda b: other_upgrade(str(b.get("app", ""))),
     "/api/other-uninstall": lambda b: other_uninstall(str(b.get("app", ""))),
